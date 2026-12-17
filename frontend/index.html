@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IoT5 Cloud Console — Kelompok 2 Kelas 5C (D3)</title>
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">5C</div>
+        <div>
+          <h1>E-Nose Ops</h1>
+          <span>Kelompok 2 &bull; Dataset D3</span>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-page="historis">📈 Grafik Historis</button>
+        <button class="nav-item" data-page="realtime">⚡ Data Realtime</button>
+        <button class="nav-item" data-page="ota">🔧 OTA Manager</button>
+        <button class="nav-item" data-page="laporan">📄 Laporan Otomatis</button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <label class="field-label" for="adminKeyInput">Admin API Key</label>
+        <input id="adminKeyInput" type="password" placeholder="X-API-Key OTA..." />
+        <div class="conn-row">
+          <span id="statusDot" class="dot"></span>
+          <span id="globalStatus">Menghubungkan...</span>
+        </div>
+        <button id="btnConnect" class="btn btn-outline btn-sm">Pause Koneksi</button>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h2 id="pageTitle">Grafik Historis Sensor &amp; Inferensi</h2>
+          <p class="subtitle">Backend: <code id="backendLabel">http://127.0.0.1:8080</code></p>
+        </div>
+        <div class="topbar-right">
+          <span class="clock" id="clockDisplay">00:00:00 WIB</span>
+        </div>
+      </header>
+
+      <!-- PAGE 1: HISTORIS -->
+      <section class="page active" id="page-historis">
+        <div class="kpi-row">
+          <div class="kpi">
+            <span>Total Titik Data</span>
+            <strong id="kpiTotal">0</strong>
+          </div>
+          <div class="kpi accent">
+            <span>Perangkat Aktif</span>
+            <strong id="kpiDevices">0</strong>
+          </div>
+          <div class="kpi warn">
+            <span>Suhu Terakhir</span>
+            <strong id="kpiTemp">-</strong>
+          </div>
+          <div class="kpi info">
+            <span>Kelembapan Terakhir</span>
+            <strong id="kpiHum">-</strong>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h3>Tren Pembacaan per Device</h3>
+            <div class="controls">
+              <select id="historyLimit">
+                <option value="100">100 titik</option>
+                <option value="300" selected>300 titik</option>
+                <option value="800">800 titik</option>
+              </select>
+              <button class="btn btn-primary btn-sm" id="btnRefreshHistory">Refresh</button>
+              <button class="btn btn-success btn-sm" id="btnExportHistory">Export CSV</button>
+            </div>
+          </div>
+          <div id="deviceFilters" class="chip-row"></div>
+          <div class="chart-wrap">
+            <canvas id="historyChart"></canvas>
+          </div>
+          <p class="muted-note" id="historyStatus"></p>
+        </div>
+      </section>
+
+      <!-- PAGE 2: REALTIME -->
+      <section class="page" id="page-realtime">
+        <div class="panel-head" style="margin-bottom:14px;">
+          <h3>Pembacaan Terbaru per Perangkat (Auto-refresh 2s)</h3>
+          <button class="btn btn-success btn-sm" id="btnExportRealtime">Export CSV</button>
+        </div>
+        <div id="realtimeGrid" class="card-grid"></div>
+      </section>
+
+      <!-- PAGE 3: OTA MANAGER -->
+      <section class="page" id="page-ota">
+        <div class="panel" style="margin-bottom:16px;">
+          <div class="panel-head">
+            <h3>Status OTA Perangkat (ESP32-S3)</h3>
+            <button class="btn btn-outline btn-sm" id="btnRefreshOtaDevices">Refresh Status</button>
+          </div>
+          <div id="otaDeviceGrid" class="card-grid"></div>
+        </div>
+
+        <div class="split">
+          <div class="panel">
+            <h3>Upload Firmware (.bin) ke Azure Blob</h3>
+            <p class="muted-note" style="margin-bottom:12px;">Wajib isi Admin API Key di sidebar kiri terlebih dahulu.</p>
+            <form id="formOtaUpload" class="form">
+              <label>Versi Firmware (SemVer)
+                <input type="text" id="otaVersion" placeholder="1.0.1" required />
+              </label>
+              <label>Catatan Rilis
+                <textarea id="otaNotes" rows="2" placeholder="Deskripsi pembaruan..." required></textarea>
+              </label>
+              <label>Diupload Oleh
+                <input type="text" id="otaUploader" placeholder="Nama" required />
+              </label>
+              <div id="dropZone" class="dropzone">
+                <input type="file" id="otaFile" accept=".bin" hidden required />
+                <p id="otaFileName">Klik atau tarik file <strong>.bin</strong> ke sini</p>
+              </div>
+              <button type="submit" id="btnOtaUpload" class="btn btn-primary">Upload Firmware</button>
+              <p id="otaUploadStatus" class="status-msg"></p>
+            </form>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h3>Registry Firmware</h3>
+              <button class="btn btn-outline btn-sm" id="btnRefreshFw">Refresh</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Versi</th>
+                    <th>File &amp; SHA-256</th>
+                    <th>Ukuran &amp; Uploader</th>
+                    <th>Status</th>
+                    <th>Aksi</th>
+                  </tr>
+                </thead>
+                <tbody id="firmwareTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 4: LAPORAN OTOMATIS -->
+      <section class="page" id="page-laporan">
+        <div class="panel">
+          <h3>Pembangkit Laporan PDF Otomatis (gnuplot + LaTeX)</h3>
+          <p class="muted-note" style="margin:6px 0 16px;">
+            Sesuai panduan 5C, laporan PDF otomatis dijalankan oleh skrip server (<code>jalankan.sh</code>) dari data basis data non-sintetis, menghasilkan grafik gnuplot dan file <code>laporan.pdf</code>.
+          </p>
+          <div class="split">
+            <div class="form">
+              <label>Periode Awal
+                <input type="date" id="repStart" />
+              </label>
+              <label>Periode Akhir
+                <input type="date" id="repEnd" />
+              </label>
+              <button class="btn btn-primary" id="btnGenReport">Bangkitkan Laporan PDF</button>
+              <p id="reportStatus" class="status-msg"></p>
+            </div>
+            <div class="code-box">
+              <strong>Perintah Manual (Fallback):</strong>
+              <pre id="reportCmd">./jalankan.sh 2026-12-01 2026-12-17</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

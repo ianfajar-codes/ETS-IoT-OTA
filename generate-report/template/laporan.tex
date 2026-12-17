@@ -1,0 +1,31 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{graphicx,booktabs,tabularx}
+\IfFileExists{nilai.tex}{\input{nilai}}{\input{nilai_contoh}}
+
+\title{Laporan Otomatis Platform IoT 5C}
+\date{\periodeAwal{} sampai \periodeAkhir{}}
+
+\begin{document}
+\maketitle
+
+\section{Metadata Laporan}
+\begin{tabularx}{\textwidth}{@{}p{5cm}X@{}}
+\toprule
+Periode data & \periodeAwal{} sampai \periodeAkhir{} \\
+Jumlah perangkat & \jumlahPerangkat{} \\
+SHA-256 stat.json (ringkas) & \texttt{\hashStat{}} \\
+\bottomrule
+\end{tabularx}
+
+\section{Kesehatan Penerimaan}
+Pada periode ini platform menerima \pesanDiterima{} pesan, menolak \pesanDitolak{} pesan, dan membuang \pesanDuplikat{} duplikat (laju penolakan \lajuPenolakan{}\%).
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.78\textwidth]{gbr/latensi_cdf.pdf}
+  \caption{CDF empiris kelatenan. Sumber data: \texttt{dat/latensi\_cdf.dat}; skrip: \texttt{gnuplot/latensi\_cdf.gp}.}
+\end{figure}
+
+\end{document}
