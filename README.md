@@ -98,9 +98,9 @@ Keep `DRY_RUN_OTA = true` in `src/main.rs` when testing with dummy `.bin` files.
 ### 4. Generate Automated PDF Report
 Run from Git Bash, WSL, Linux, or macOS:
 ```bash
-cd laporan_otomatis
-chmod +x jalankan.sh
-./jalankan.sh 2026-12-01 2026-12-17
+cd generate_report
+chmod +x run.sh
+./run.sh 2026-12-01 2026-12-17
 ```
 Outputs are written to `hasil/laporan_YYYYMMDD.pdf`, `hasil/stat.json.sha256`, and `hasil/laporan.sha256`.
 
@@ -122,10 +122,6 @@ Outputs are written to `hasil/laporan_YYYYMMDD.pdf`, `hasil/stat.json.sha256`, a
 | `PUT` / `POST` | `/api/ota/firmware/{id}/activate` | `X-API-Key` | Activate firmware & publish MQTT trigger |
 | `DELETE` | `/api/ota/firmware/{id}` | `X-API-Key` | Delete firmware metadata and blob |
 | `GET` | `/api/ota/devices` | `X-API-Key` | List devices and their OTA status |
-
-## Security Notes
-
-Never commit `.env`, `esp32-s3/.cargo/config.toml` (when containing real credentials), API keys, connection strings, private certificates, or compiled `.bin` / `target/` build artifacts. Use `.env.example` and `config.toml.example` as templates instead.
 
 ## License
 
