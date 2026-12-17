@@ -22,7 +22,7 @@ An end-to-end IoT monitoring, firmware registry, Over-the-Air (OTA) update, and 
 │   │   └── ota.rs               # Firmware upload, activation, download & status handlers
 │   ├── .env.example
 │   └── Cargo.toml
-├── dashboard/                   # Static frontend (HTML, CSS, JS + Chart.js)
+├── frontend/                   # Static frontend (HTML, CSS, JS + Chart.js)
 │   ├── index.html
 │   ├── style.css
 │   └── app.js
