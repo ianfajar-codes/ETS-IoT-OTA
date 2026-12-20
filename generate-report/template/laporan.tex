@@ -1,0 +1,69 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{graphicx,booktabs,tabularx}
+\input{nilai}
+
+\title{Laporan Otomatis Platform IoT 5C (Dataset D3)}
+\date{\periodeAwal{} sampai \periodeAkhir{}}
+
+\begin{document}
+\maketitle
+
+\section{Metadata Laporan}
+\begin{tabularx}{\textwidth}{@{}p{5.8cm}X@{}}
+\toprule
+Periode data & \periodeAwal{} sampai \periodeAkhir{} \\
+Waktu pembangkitan & \waktuBangkit{} \\
+Versi perangkat lunak pembangkit & \versiPembangkit{} \\
+Jumlah baris dihitung (non-sintetis) & \barisDihitung{} \\
+Jumlah perangkat & \jumlahPerangkat{} \\
+SHA-256 \texttt{stat.json} (ringkas) & \texttt{\hashStat{}} \\
+\bottomrule
+\end{tabularx}
+
+\section{1. Kesehatan Penerimaan}
+Platform menerima \pesanDiterima{} pesan valid, menolak \pesanDitolak{} pesan (masuk \emph{dead-letter}), dan membuang \pesanDuplikat{} pesan duplikat (laju penolakan \lajuPenolakan{}\%).
+
+\section{2. Ketersediaan Perangkat}
+Proporsi perangkat dalam status daring pada saat laporan dibangkitkan adalah \proporsiDaring{}\%, dengan \episodeLuring{} episode hilang kontak (\emph{offline will}).
+
+\section{3. Sebaran Hasil Inferensi (Dataset D3)}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Variabel & Rata-rata & Simp. Baku & Minimum & Maksimum \\
+\midrule
+Ethylene (ppm) & \ethMean{} & \ethStd{} & \ethMin{} & \ethMax{} \\
+CO / Gas Pendamping (ppm) & \coMean{} & \coStd{} & \coMin{} & \coMax{} \\
+\bottomrule
+\end{tabular}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.80\textwidth]{gbr/inferensi_sebar.pdf}
+  \caption{Sebaran hasil inferensi non-sintetis. Sumber: \texttt{dat/inferensi\_sebar.dat}.}
+\end{figure}
+
+\section{4. Kelatenan Ujung ke Ujung}
+Kelatenan dihitung dari selisih waktu penerimaan server terhadap stempel waktu terbit perangkat (atau jatuh ke \texttt{latensi\_inferensi\_us} jika sinkronisasi tidak tersedia): median \latMedian{} ms, persentil ke-95 \latP95{} ms, dan maksimum \latMax{} ms.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.78\textwidth]{gbr/latensi_cdf.pdf}
+  \caption{CDF empiris kelatenan ujung ke ujung. Sumber: \texttt{dat/latensi\_cdf.dat}.}
+\end{figure}
+
+\section{5. Kampanye OTA}
+\begin{tabularx}{\textwidth}{@{}p{5.8cm}X@{}}
+\toprule
+Jumlah perangkat sasaran kampanye & \otaSasaran{} \\
+Berhasil (\texttt{CONFIRMED}) & \otaBerhasil{} \\
+Gagal (\texttt{FAILED}) & \otaGagal{} \\
+\emph{Rollback} (\texttt{ROLLED\_BACK}) & \otaRollback{} \\
+\bottomrule
+\end{tabularx}
+
+\section{6. Pembandingan Antarperangkat}
+Uji statistik yang digunakan: \ujiNama{} (asumsi distribusi tidak mewajibkan varians sama). Diperoleh nilai $p = \ujiP{}$ dengan ukuran efek \ujiEfek{}.
+
+\end{document}
