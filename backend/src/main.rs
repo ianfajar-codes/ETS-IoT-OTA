@@ -3,208 +3,150 @@ mod mqtt;
 mod ota;
 
 use actix_cors::Cors;
-use actix_multipart::form::MultipartFormConfig;
-use actix_web::{web, App, HttpResponse, HttpServer, Responder};
-use azure_storage::ConnectionString;
+use actix_web::{get, web, App, HttpResponse, HttpServer, Responder};
+use azure_storage::StorageCredentials;
 use azure_storage_blobs::prelude::*;
-use futures_util::stream::TryStreamExt;
-use models::{DeviceCheckin, FirmwareRecord, InferenceResult, SensorPayload};
-use mongodb::bson::doc;
-use mongodb::{Client, Collection, IndexModel};
+use futures_util::StreamExt;
+use models::{AlarmRecord, DeadLetterRecord, InferenceRecord, IngestionStats};
+use mongodb::{bson::doc, options::FindOptions, Client, Database};
+use mqtt::IngestionCounters;
 use rumqttc::AsyncClient;
-use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 pub struct AppState {
-    pub inference_collection: Collection<InferenceResult>,
-    pub firmware_collection: Collection<FirmwareRecord>,
-    pub device_collection: Collection<DeviceCheckin>,
-    pub firmware_container: ContainerClient,
-    pub storage_account_name: String,
-    pub firmware_container_name: String,
+    pub db: Database,
+    pub blob_container: ContainerClient,
     pub mqtt_client: AsyncClient,
-    pub ota_trigger_topic: String,
+    pub mqtt_tenant: String,
+    pub api_key: String,
+    pub counters: Arc<IngestionCounters>,
 }
 
-#[derive(serde::Deserialize)]
-struct LimitQuery {
-    limit: Option<i64>,
+#[get("/health")]
+async fn health(state: web::Data<AppState>) -> impl Responder {
+    HttpResponse::Ok().json(IngestionStats {
+        received: state.counters.received.load(Ordering::Relaxed),
+        rejected: state.counters.rejected.load(Ordering::Relaxed),
+        duplicate: state.counters.duplicate.load(Ordering::Relaxed),
+    })
 }
 
-async fn fetch_latest(
-    data: &AppState,
-    limit: i64,
-) -> Result<Vec<InferenceResult>, mongodb::error::Error> {
-    let opts = mongodb::options::FindOptions::builder()
-        .sort(doc! { "timestamp": -1 })
+/// D3: Deret waktu inferensi (default 300 terbaru)
+#[get("/api/inference/history")]
+async fn inference_history(
+    state: web::Data<AppState>,
+    query: web::Query<std::collections::HashMap<String, String>>,
+) -> impl Responder {
+    let limit: i64 = query.get("limit").and_then(|s| s.parse().ok()).unwrap_or(300);
+    let col = state.db.collection::<InferenceRecord>("telemetry_inference");
+    let opts = FindOptions::builder()
+        .sort(doc! { "received_at": -1 })
         .limit(limit)
         .build();
-    data.inference_collection
-        .find(None, opts)
-        .await?
-        .try_collect()
-        .await
-}
-
-async fn health() -> impl Responder {
-    HttpResponse::Ok().body("ok")
-}
-
-async fn post_inference(
-    data: web::Data<AppState>,
-    payload: web::Json<SensorPayload>,
-) -> impl Responder {
-    let doc = payload.into_inner().into_result();
-    match data.inference_collection.insert_one(&doc, None).await {
-        Ok(_) => HttpResponse::Ok().json(doc),
-        Err(e) => {
-            log::error!("Insert error: {e}");
-            HttpResponse::InternalServerError().body("Gagal simpan data")
-        }
+    let mut cursor = match col.find(doc! { "synthetic": false }, opts).await {
+        Ok(c) => c,
+        Err(e) => return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})),
+    };
+    let mut rows = Vec::new();
+    while let Some(Ok(r)) = cursor.next().await {
+        rows.push(r);
     }
+    rows.reverse();
+    HttpResponse::Ok().json(rows)
 }
 
-async fn get_latest(data: web::Data<AppState>) -> impl Responder {
-    match fetch_latest(&data, 20).await {
-        Ok(r) => HttpResponse::Ok().json(r),
-        Err(e) => {
-            log::error!("Query error: {e}");
-            HttpResponse::InternalServerError().body("Gagal ambil data")
-        }
+/// D6: Alarm aktif & riwayat
+#[get("/api/alarms")]
+async fn list_alarms(state: web::Data<AppState>) -> impl Responder {
+    let col = state.db.collection::<AlarmRecord>("alarms");
+    let opts = FindOptions::builder().sort(doc! { "ts": -1 }).limit(100).build();
+    let mut cursor = match col.find(None, opts).await {
+        Ok(c) => c,
+        Err(e) => return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})),
+    };
+    let mut rows = Vec::new();
+    while let Some(Ok(r)) = cursor.next().await {
+        rows.push(r);
     }
+    HttpResponse::Ok().json(rows)
 }
 
-async fn get_history(data: web::Data<AppState>, q: web::Query<LimitQuery>) -> impl Responder {
-    let limit = q.limit.unwrap_or(300).clamp(1, 2000);
-    match fetch_latest(&data, limit).await {
-        Ok(mut r) => {
-            r.reverse();
-            HttpResponse::Ok().json(r)
-        }
-        Err(e) => {
-            log::error!("Query error: {e}");
-            HttpResponse::InternalServerError().body("Gagal ambil histori")
-        }
+/// D6: Surat mati (dead-letter)
+#[get("/api/dead-letters")]
+async fn list_dead_letters(state: web::Data<AppState>) -> impl Responder {
+    let col = state.db.collection::<DeadLetterRecord>("dead_letters");
+    let opts = FindOptions::builder().sort(doc! { "ts": -1 }).limit(100).build();
+    let mut cursor = match col.find(None, opts).await {
+        Ok(c) => c,
+        Err(e) => return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})),
+    };
+    let mut rows = Vec::new();
+    while let Some(Ok(r)) = cursor.next().await {
+        rows.push(r);
     }
-}
-
-async fn get_latest_per_device(data: web::Data<AppState>) -> impl Responder {
-    match fetch_latest(&data, 300).await {
-        Ok(r) => {
-            let mut seen = HashSet::new();
-            let out: Vec<_> = r
-                .into_iter()
-                .filter(|x| seen.insert(x.device_id.clone()))
-                .collect();
-            HttpResponse::Ok().json(out)
-        }
-        Err(e) => {
-            log::error!("Query error: {e}");
-            HttpResponse::InternalServerError().body("Gagal ambil data realtime")
-        }
-    }
+    HttpResponse::Ok().json(rows)
 }
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     dotenvy::dotenv().ok();
-    env_logger::init_from_env(env_logger::Env::new().default_filter_or("info"));
+    env_logger::init();
 
-    // --- Cosmos DB (Mongo) ---
-    let conn_str =
-        std::env::var("COSMOS_CONNECTION_STRING").expect("COSMOS_CONNECTION_STRING belum di-set");
+    let cosmos_uri = std::env::var("COSMOS_CONNECTION_STRING").expect("COSMOS_CONNECTION_STRING wajib");
     let db_name = std::env::var("COSMOS_DB_NAME").unwrap_or_else(|_| "enose_d3".into());
-    let opts = mongodb::options::ClientOptions::parse(&conn_str)
-        .await
-        .expect("COSMOS_CONNECTION_STRING tidak valid");
-    let db = Client::with_options(opts)
-        .expect("Gagal buat client Mongo")
-        .database(&db_name);
+    let mongo_client = Client::with_uri_str(&cosmos_uri).await.expect("Gagal konek Cosmos DB");
+    let db = mongo_client.database(&db_name);
 
-    let inference_collection: Collection<InferenceResult> = db.collection("inference_results");
-    let firmware_collection: Collection<FirmwareRecord> = db.collection("firmware_records");
-    let device_collection: Collection<DeviceCheckin> = db.collection("devices");
+    let storage_conn = std::env::var("AZURE_STORAGE_CONNECTION_STRING").expect("AZURE_STORAGE_CONNECTION_STRING wajib");
+    let container_name = std::env::var("AZURE_STORAGE_CONTAINER").unwrap_or_else(|_| "firmware".into());
+    let account = storage_conn.split(';').find_map(|p| p.strip_prefix("AccountName=")).expect("AccountName tidak ada");
+    let key = storage_conn.split(';').find_map(|p| p.strip_prefix("AccountKey=")).expect("AccountKey tidak ada");
+    let creds = StorageCredentials::access_key(account.to_string(), key.to_string());
+    let blob_container = ClientBuilder::new(account, creds).container_client(container_name);
 
-    let _ = inference_collection
-        .create_index(IndexModel::builder().keys(doc! { "timestamp": -1 }).build(), None)
-        .await;
-    let _ = device_collection
-        .create_index(IndexModel::builder().keys(doc! { "device_id": 1 }).build(), None)
-        .await;
+    let mqtt_host = std::env::var("MQTT_BROKER_HOST").expect("MQTT_BROKER_HOST wajib");
+    let mqtt_port: u16 = std::env::var("MQTT_BROKER_PORT").unwrap_or_else(|_| "1883".into()).parse().unwrap_or(1883);
+    let mqtt_user = std::env::var("MQTT_USERNAME").ok();
+    let mqtt_pass = std::env::var("MQTT_PASSWORD").ok();
+    let mqtt_tenant = std::env::var("MQTT_TENANT").unwrap_or_else(|_| "g01-5a5c".into());
+    let api_key = std::env::var("OTA_ADMIN_API_KEY").expect("OTA_ADMIN_API_KEY wajib");
 
-    // --- Azure Blob Storage ---
-    let storage_conn = std::env::var("AZURE_STORAGE_CONNECTION_STRING")
-        .expect("AZURE_STORAGE_CONNECTION_STRING belum di-set");
-    let firmware_container_name =
-        std::env::var("AZURE_STORAGE_CONTAINER").unwrap_or_else(|_| "firmware".into());
-    let parsed = ConnectionString::new(&storage_conn)
-        .expect("AZURE_STORAGE_CONNECTION_STRING tidak valid");
-    let storage_account_name = parsed
-        .account_name
-        .expect("Connection string tanpa AccountName")
-        .to_string();
-    let creds = parsed
-        .storage_credentials()
-        .expect("Gagal baca credentials storage");
-    let firmware_container = ClientBuilder::new(storage_account_name.clone(), creds)
-        .container_client(firmware_container_name.clone());
-
-    // --- MQTT (subscribe sensor & ota/status + publisher ota/trigger) ---
-    let (mqtt_client, ota_trigger_topic) =
-        mqtt::start_mqtt_subscriber(inference_collection.clone(), device_collection.clone());
+    let counters = Arc::new(IngestionCounters::new());
+    let mqtt_client = mqtt::start_mqtt_subscriber(
+        db.clone(),
+        counters.clone(),
+        mqtt_tenant.clone(),
+        mqtt_host,
+        mqtt_port,
+        mqtt_user,
+        mqtt_pass,
+    );
 
     let state = web::Data::new(AppState {
-        inference_collection,
-        firmware_collection,
-        device_collection,
-        firmware_container,
-        storage_account_name,
-        firmware_container_name,
+        db,
+        blob_container,
         mqtt_client,
-        ota_trigger_topic,
+        mqtt_tenant,
+        api_key,
+        counters,
     });
 
-    println!("Backend berjalan di http://0.0.0.0:8080");
+    log::info!("Backend 5C berjalan di http://0.0.0.0:8080");
     HttpServer::new(move || {
+        let cors = Cors::permissive();
         App::new()
-            .wrap(Cors::permissive())
+            .wrap(cors)
             .app_data(state.clone())
-            .app_data(
-                MultipartFormConfig::default()
-                    .total_limit(16 * 1024 * 1024)
-                    .memory_limit(16 * 1024 * 1024),
-            )
-            .route("/health", web::get().to(health))
-            .route("/api/inference", web::post().to(post_inference))
-            .route("/api/inference/latest", web::get().to(get_latest))
-            .route("/api/inference/history", web::get().to(get_history))
-            .route(
-                "/api/inference/latest-per-device",
-                web::get().to(get_latest_per_device),
-            )
-            // OTA: dipanggil ESP32
-            .route("/api/ota/check", web::get().to(ota::check_update))
-            .route("/api/ota/download", web::get().to(ota::download_active_firmware))
-            .route(
-                "/api/ota/download/{firmware_id}",
-                web::get().to(ota::download_firmware),
-            )
-            .route("/api/ota/confirm", web::post().to(ota::confirm_update))
-            // OTA: admin (X-API-Key)
-            .route("/api/ota/upload", web::post().to(ota::upload_firmware))
-            .route("/api/ota/firmware", web::get().to(ota::list_firmware))
-            .route(
-                "/api/ota/firmware/{firmware_id}/activate",
-                web::put().to(ota::activate_firmware),
-            )
-            .route(
-                "/api/ota/firmware/{firmware_id}/activate",
-                web::post().to(ota::activate_firmware),
-            )
-            .route(
-                "/api/ota/firmware/{firmware_id}",
-                web::delete().to(ota::delete_firmware),
-            )
-            .route("/api/ota/devices", web::get().to(ota::list_devices))
+            .service(health)
+            .service(inference_history)
+            .service(list_alarms)
+            .service(list_dead_letters)
+            .service(ota::upload_firmware)
+            .service(ota::list_firmware)
+            .service(ota::activate_firmware)
+            .service(ota::delete_firmware)
+            .service(ota::list_devices)
     })
     .bind(("0.0.0.0", 8080))?
     .run()

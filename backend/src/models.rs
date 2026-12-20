@@ -1,137 +1,155 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Dokumen telemetri & inferensi yang disimpan di Cosmos DB.
-/// Mendukung field inti (temperature/humidity) + field Dataset D3 (regresi gas).
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct InferenceResult {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GasValues {
+    pub gas_companion_ppm: f64,
+    pub ethylene_ppm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferenceRecord {
+    pub schema_version: String,
     pub device_id: String,
-    pub temperature: f64,
-    pub humidity: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fw_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>, // "replay" | "live"
-    #[serde(default)]
+    pub msg_id: String,
+    pub ts: String,
+    pub ts_sync: bool,
+    pub uptime_ms: u64,
+    pub fw_version: String,
+    pub mode: String,
     pub synthetic: bool,
-    // Output regresi Dataset D3 (ppm)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ethylene_ppm: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub co_ppm: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub methane_ppm: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prediction: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confidence: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inference_time_ms: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gas_sensors: Option<Value>,
-    pub timestamp: DateTime<Utc>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub model_sha256: Option<String>,
+    #[serde(default)]
+    pub tugas: Option<String>,
+    pub nilai: GasValues,
+    #[serde(default)]
+    pub nilai_satuan: Option<String>,
+    #[serde(default)]
+    pub latensi_inferensi_us: Option<u64>,
+    #[serde(default)]
+    pub sumber_cuplikan: Option<String>,
+    #[serde(default)]
+    pub di_luar_rentang: bool,
+    pub received_at: String,
 }
 
-/// Payload mentah dari ESP (MQTT/HTTP).
-#[derive(Debug, Deserialize)]
-pub struct SensorPayload {
-    pub device_id: Option<String>,
-    pub temperature: f64,
-    pub humidity: f64,
-    pub fw_version: Option<String>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeadLetterRecord {
+    pub ts: String,
+    pub topic: String,
+    pub reason: String,
+    pub payload: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlarmRecord {
+    pub ts: String,
+    pub device_id: String,
+    pub level: String,      // "peringatan" | "kritis"
+    pub alarm_type: String, // "ethylene_tinggi" | "co_tinggi" | "offline_will" | "device_event"
+    pub message: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceStateRecord {
+    pub device_id: String,
+    pub status: String, // "online" | "offline"
+    pub alasan: String, // "boot" | "shutdown" | "will"
+    pub fw_version: String,
+    #[serde(default)]
+    pub slot_aktif: Option<String>,
+    #[serde(default)]
     pub mode: Option<String>,
-    pub synthetic: Option<bool>,
-    pub ethylene_ppm: Option<f64>,
-    pub co_ppm: Option<f64>,
-    pub methane_ppm: Option<f64>,
-    pub prediction: Option<String>,
-    pub confidence: Option<f64>,
-    pub inference_time_ms: Option<u32>,
-    pub gas_sensors: Option<Value>,
-    pub timestamp: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub ts_sync: bool,
+    pub last_seen: String,
+    // Kemajuan OTA terakhir (D4)
+    #[serde(default)]
+    pub ota_campaign_id: Option<String>,
+    #[serde(default)]
+    pub ota_state: Option<String>,
+    #[serde(default)]
+    pub ota_alasan: Option<String>,
+    #[serde(default)]
+    pub ota_chunk_diterima: Option<u32>,
+    #[serde(default)]
+    pub ota_chunk_total: Option<u32>,
+    #[serde(default)]
+    pub ota_target_fw: Option<String>,
+    #[serde(default)]
+    pub ota_updated_at: Option<String>,
 }
 
-impl SensorPayload {
-    pub fn into_result(self) -> InferenceResult {
-        InferenceResult {
-            device_id: self.device_id.unwrap_or_else(|| "PC02".to_string()),
-            temperature: self.temperature,
-            humidity: self.humidity,
-            fw_version: self.fw_version,
-            mode: self.mode.or_else(|| Some("replay".to_string())),
-            synthetic: self.synthetic.unwrap_or(false),
-            ethylene_ppm: self.ethylene_ppm,
-            co_ppm: self.co_ppm,
-            methane_ppm: self.methane_ppm,
-            prediction: self.prediction,
-            confidence: self.confidence,
-            inference_time_ms: self.inference_time_ms,
-            gas_sensors: self.gas_sensors,
-            timestamp: self.timestamp.unwrap_or_else(Utc::now),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct OtaStatusMsg {
-    pub device_id: Option<String>,
-    pub current_fw_version: Option<String>,
-    pub fw_state: String, // IDLE | DOWNLOADING | VERIFYING | VERIFIED | UPDATING | UPDATED | FAILED
-    pub fw_error: Option<String>,
-    pub target_version: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FirmwareRecord {
     pub firmware_id: String,
     pub version: String,
-    pub filename: String,
-    pub blob_name: String,
-    pub blob_url: String,
+    pub version_code: u32,
+    pub min_fw_version_code: u32,
+    pub size_bytes: usize,
     pub sha256: String,
-    pub file_size: u64,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub uploaded_by: String,
+    pub blob_name: String,
     pub is_active: bool,
-    pub uploaded_at: DateTime<Utc>,
+    pub allow_downgrade: bool,
+    #[serde(default)]
+    pub changelog: String,
+    pub uploaded_at: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct DeviceCheckin {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestionStats {
+    pub received: u64,
+    pub rejected: u64,
+    pub duplicate: u64,
+}
+
+/// Struktur JSON `ota/offer` sesuai kontrak_ota_v1.0.md
+#[derive(Debug, Clone, Serialize)]
+pub struct OtaOfferManifest {
+    pub schema_version: String,
+    pub campaign_id: String,
+    pub device_id: String,
+    pub ts: String,
+    pub fw_version: String,
+    pub fw_version_code: u32,
+    pub fw_sha256: String,
+    pub fw_size_byte: usize,
+    pub chunk_size_byte: usize,
+    pub chunk_count: usize,
+    pub chunk_encoding: String,
+    pub min_fw_version_code: u32,
+    pub allow_downgrade: bool,
+    pub timeout_unduh_s: u32,
+    pub timeout_self_test_s: u32,
+}
+
+/// Struktur JSON `ota/chunk`
+#[derive(Debug, Clone, Serialize)]
+pub struct OtaChunkPayload {
+    pub schema_version: String,
+    pub campaign_id: String,
+    pub device_id: String,
+    pub seq: usize,
+    pub total: usize,
+    pub data: String,
+    pub chunk_sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ActivateOtaRequest {
     pub device_id: String,
     #[serde(default)]
-    pub current_version: String,
-    #[serde(default)]
-    pub update_status: String, // up-to-date | pending | downloading | verified | success | failed
-    #[serde(default)]
-    pub fw_error: Option<String>,
-    #[serde(default)]
-    pub last_check_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub last_update_at: Option<DateTime<Utc>>,
+    pub allow_downgrade: bool,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct OtaCheckQuery {
-    pub device_id: String,
-    pub current_version: String,
+pub fn now_iso() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-#[derive(Debug, Serialize)]
-pub struct OtaCheckResponse {
-    pub update_available: bool,
-    pub firmware_id: Option<String>,
-    pub version: Option<String>,
-    pub sha256: Option<String>,
-    pub file_size: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct OtaConfirmBody {
-    pub device_id: String,
-    pub firmware_id: String,
-    pub status: String, // "success" | "failed"
+pub fn is_valid_iso_prefix(v: &Value) -> bool {
+    v.as_str().map(|s| s.len() >= 19 && s.contains('T')).unwrap_or(false)
 }

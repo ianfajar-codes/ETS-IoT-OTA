@@ -1,393 +1,254 @@
-use crate::models::*;
-use crate::mqtt::now_str;
+use crate::models::{now_iso, ActivateOtaRequest, FirmwareRecord, OtaChunkPayload, OtaOfferManifest};
 use crate::AppState;
-use actix_multipart::form::{bytes::Bytes as MpBytes, text::Text as MpText, MultipartForm};
-use actix_web::{web, HttpRequest, HttpResponse, Responder};
-use futures_util::stream::TryStreamExt;
+use actix_multipart::Multipart;
+use actix_web::{delete, get, post, put, web, HttpRequest, HttpResponse, Responder};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use futures_util::StreamExt;
 use mongodb::bson::doc;
 use rumqttc::QoS;
-use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use uuid::Uuid;
 
-fn is_admin(req: &HttpRequest) -> bool {
-    let expected = std::env::var("OTA_ADMIN_API_KEY").unwrap_or_default();
-    if expected.is_empty() {
-        return false;
-    }
+const CHUNK_SIZE_BYTE: usize = 1024;
+const CHUNK_DELAY_MS: u64 = 100; // 10 chunk/detik (aman di bawah maks 20/detik)
+
+fn check_api_key(req: &HttpRequest, expected: &str) -> bool {
     req.headers()
         .get("X-API-Key")
         .and_then(|v| v.to_str().ok())
-        .map(|v| v == expected)
+        .map(|k| k == expected)
         .unwrap_or(false)
 }
 
-macro_rules! require_admin {
-    ($req:expr) => {
-        if !is_admin(&$req) {
-            return HttpResponse::Unauthorized().body("X-API-Key tidak valid");
-        }
-    };
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    format!("{:x}", hasher.finalize())
 }
 
-#[derive(MultipartForm)]
-pub struct UploadForm {
-    pub version: MpText<String>,
-    pub description: Option<MpText<String>>,
-    pub uploaded_by: Option<MpText<String>>,
-    pub file: MpBytes,
-}
-
-/// POST /api/ota/upload (admin): .bin -> Blob Storage, metadata -> Cosmos DB.
+/// POST /api/ota/upload (multipart: file, version, version_code, min_fw_version_code, changelog)
+#[post("/api/ota/upload")]
 pub async fn upload_firmware(
     req: HttpRequest,
-    data: web::Data<AppState>,
-    MultipartForm(form): MultipartForm<UploadForm>,
+    state: web::Data<AppState>,
+    mut payload: Multipart,
 ) -> impl Responder {
-    require_admin!(req);
-    let version = form.version.into_inner().trim().trim_start_matches('v').to_string();
-    if semver::Version::parse(&version).is_err() {
-        return HttpResponse::BadRequest().body("Versi harus SemVer, contoh 1.0.1");
+    if !check_api_key(&req, &state.api_key) {
+        return HttpResponse::Unauthorized().json(serde_json::json!({"error": "Invalid X-API-Key"}));
     }
-    let bytes = form.file.data.to_vec();
-    if bytes.is_empty() {
-        return HttpResponse::BadRequest().body("File firmware kosong");
-    }
-    let filename = form.file.file_name.unwrap_or_else(|| "firmware.bin".into());
-    let firmware_id = Uuid::new_v4().to_string();
-    let blob_name = format!("{firmware_id}_{filename}");
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
-    let file_size = bytes.len() as u64;
 
-    let blob = data.firmware_container.blob_client(&blob_name);
-    if let Err(e) = blob
-        .put_block_blob(bytes)
+    let mut file_bytes: Vec<u8> = Vec::new();
+    let mut version = String::from("0.1.0");
+    let mut version_code: u32 = 100;
+    let mut min_fw_version_code: u32 = 0;
+    let mut changelog = String::new();
+
+    while let Some(Ok(mut field)) = payload.next().await {
+        let name = field.name().to_string();
+        let mut buf = Vec::new();
+        while let Some(Ok(chunk)) = field.next().await {
+            buf.extend_from_slice(&chunk);
+        }
+        match name.as_str() {
+            "file" => file_bytes = buf,
+            "version" => version = String::from_utf8_lossy(&buf).trim().to_string(),
+            "version_code" => version_code = String::from_utf8_lossy(&buf).trim().parse().unwrap_or(100),
+            "min_fw_version_code" => min_fw_version_code = String::from_utf8_lossy(&buf).trim().parse().unwrap_or(0),
+            "changelog" => changelog = String::from_utf8_lossy(&buf).trim().to_string(),
+            _ => {}
+        }
+    }
+
+    if file_bytes.is_empty() {
+        return HttpResponse::BadRequest().json(serde_json::json!({"error": "File .bin kosong"}));
+    }
+
+    let firmware_id = Uuid::new_v4().to_string();
+    let blob_name = format!("{}-{}.bin", version, firmware_id);
+    let sha256 = sha256_hex(&file_bytes);
+
+    // Upload ke Azure Blob Storage
+    if let Err(e) = state
+        .blob_container
+        .blob_client(&blob_name)
+        .put_block_blob(file_bytes.clone())
         .content_type("application/octet-stream")
         .await
     {
-        log::error!("Upload Blob gagal: {e}");
-        return HttpResponse::InternalServerError().body("Gagal upload ke Blob Storage");
+        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
     }
 
-    let record = FirmwareRecord {
-        firmware_id,
+    let rec = FirmwareRecord {
+        firmware_id: firmware_id.clone(),
         version,
-        filename,
-        blob_url: format!(
-            "https://{}.blob.core.windows.net/{}/{}",
-            data.storage_account_name, data.firmware_container_name, blob_name
-        ),
-        blob_name,
+        version_code,
+        min_fw_version_code,
+        size_bytes: file_bytes.len(),
         sha256,
-        file_size,
-        description: form.description.map(|d| d.into_inner()).unwrap_or_default(),
-        uploaded_by: form.uploaded_by.map(|d| d.into_inner()).unwrap_or_default(),
+        blob_name,
         is_active: false,
-        uploaded_at: chrono::Utc::now(),
+        allow_downgrade: false,
+        changelog,
+        uploaded_at: now_iso(),
     };
 
-    match data.firmware_collection.insert_one(&record, None).await {
-        Ok(_) => HttpResponse::Ok().json(record),
-        Err(e) => {
-            log::error!("Simpan metadata firmware gagal: {e}");
-            HttpResponse::InternalServerError().body("Gagal simpan metadata firmware")
-        }
+    let col = state.db.collection::<FirmwareRecord>("firmwares");
+    if let Err(e) = col.insert_one(&rec, None).await {
+        return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}));
     }
+
+    HttpResponse::Ok().json(rec)
 }
 
-/// GET /api/ota/firmware (admin)
-pub async fn list_firmware(req: HttpRequest, data: web::Data<AppState>) -> impl Responder {
-    require_admin!(req);
-    let opts = mongodb::options::FindOptions::builder()
-        .sort(doc! { "uploaded_at": -1 })
-        .build();
-    match data.firmware_collection.find(None, opts).await {
-        Ok(c) => HttpResponse::Ok().json(c.try_collect::<Vec<_>>().await.unwrap_or_default()),
-        Err(e) => {
-            log::error!("List firmware gagal: {e}");
-            HttpResponse::InternalServerError().body("Gagal ambil daftar firmware")
-        }
+/// GET /api/ota/firmware
+#[get("/api/ota/firmware")]
+pub async fn list_firmware(req: HttpRequest, state: web::Data<AppState>) -> impl Responder {
+    if !check_api_key(&req, &state.api_key) {
+        return HttpResponse::Unauthorized().json(serde_json::json!({"error": "Invalid X-API-Key"}));
     }
+    let col = state.db.collection::<FirmwareRecord>("firmwares");
+    let mut cursor = match col.find(None, None).await {
+        Ok(c) => c,
+        Err(e) => return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})),
+    };
+    let mut items = Vec::new();
+    while let Some(Ok(doc)) = cursor.next().await {
+        items.push(doc);
+    }
+    HttpResponse::Ok().json(items)
 }
 
-/// PUT/POST /api/ota/firmware/{id}/activate (admin): aktifkan 1 firmware & kirim trigger MQTT retained.
+/// PUT /api/ota/firmware/{id}/activate — kirim `ota/offer` & `ota/chunk` via MQTT
+#[put("/api/ota/firmware/{id}/activate")]
 pub async fn activate_firmware(
     req: HttpRequest,
-    data: web::Data<AppState>,
+    state: web::Data<AppState>,
     path: web::Path<String>,
+    body: web::Json<ActivateOtaRequest>,
 ) -> impl Responder {
-    require_admin!(req);
-    let id = path.into_inner();
-    let fw = match data
-        .firmware_collection
-        .find_one(doc! { "firmware_id": &id }, None)
-        .await
-    {
-        Ok(Some(fw)) => fw,
-        Ok(None) => return HttpResponse::NotFound().body("Firmware tidak ditemukan"),
-        Err(e) => {
-            log::error!("{e}");
-            return HttpResponse::InternalServerError().body("Gagal cari firmware");
-        }
+    if !check_api_key(&req, &state.api_key) {
+        return HttpResponse::Unauthorized().json(serde_json::json!({"error": "Invalid X-API-Key"}));
+    }
+
+    let fw_id = path.into_inner();
+    let col = state.db.collection::<FirmwareRecord>("firmwares");
+    let fw = match col.find_one(doc! { "firmware_id": &fw_id }, None).await {
+        Ok(Some(f)) => f,
+        Ok(None) => return HttpResponse::NotFound().json(serde_json::json!({"error": "Firmware tidak ditemukan"})),
+        Err(e) => return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})),
     };
 
-    let _ = data
-        .firmware_collection
-        .update_many(doc! {}, doc! { "$set": { "is_active": false } }, None)
-        .await;
+    // Tandai hanya firmware ini yang aktif
+    let _ = col.update_many(doc! {}, doc! { "$set": { "is_active": false } }, None).await;
+    let _ = col.update_one(doc! { "firmware_id": &fw_id }, doc! { "$set": { "is_active": true } }, None).await;
 
-    if let Err(e) = data
-        .firmware_collection
-        .update_one(
-            doc! { "firmware_id": &id },
-            doc! { "$set": { "is_active": true } },
-            None,
-        )
-        .await
-    {
-        log::error!("Aktivasi gagal: {e}");
-        return HttpResponse::InternalServerError().body("Gagal aktifkan firmware");
+    // Unduh biner dari Azure Blob Storage
+    let bin_bytes = match state.blob_container.blob_client(&fw.blob_name).get_content().await {
+        Ok(b) => b,
+        Err(e) => return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})),
+    };
+
+    let campaign_id = format!("ota-{}", &Uuid::new_v4().to_string()[..8]);
+    let device_id = body.device_id.clone();
+    let allow_downgrade = body.allow_downgrade;
+    let chunk_count = (bin_bytes.len() + CHUNK_SIZE_BYTE - 1) / CHUNK_SIZE_BYTE;
+
+    let offer = OtaOfferManifest {
+        schema_version: "1.0".into(),
+        campaign_id: campaign_id.clone(),
+        device_id: device_id.clone(),
+        ts: now_iso(),
+        fw_version: fw.version.clone(),
+        fw_version_code: fw.version_code,
+        fw_sha256: fw.sha256.clone(),
+        fw_size_byte: bin_bytes.len(),
+        chunk_size_byte: CHUNK_SIZE_BYTE,
+        chunk_count,
+        chunk_encoding: "base64".into(),
+        min_fw_version_code: fw.min_fw_version_code,
+        allow_downgrade,
+        timeout_unduh_s: 120,
+        timeout_self_test_s: 30,
+    };
+
+    let offer_topic = format!("iot5/{}/{}/ota/offer", state.mqtt_tenant, device_id);
+    let chunk_topic = format!("iot5/{}/{}/ota/chunk", state.mqtt_tenant, device_id);
+    let offer_json = serde_json::to_string(&offer).unwrap();
+
+    if let Err(e) = state.mqtt_client.publish(offer_topic, QoS::AtLeastOnce, false, offer_json).await {
+        return HttpResponse::InternalServerError().json(serde_json::json!({"error": format!("Gagal publish ota/offer: {}", e)}));
     }
 
-    // FIX Bug 2: publish trigger OTA retained ke broker MQTT
-    let trigger = json!({
-        "event": "ota_available",
-        "firmware_id": fw.firmware_id,
-        "version": fw.version,
-        "sha256": fw.sha256,
-        "file_size": fw.file_size
-    })
-    .to_string();
+    // Kirim potongan biner di background task dengan rate limiting
+    let mqtt = state.mqtt_client.clone();
+    let cid = campaign_id.clone();
+    let did = device_id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        for (seq, part) in bin_bytes.chunks(CHUNK_SIZE_BYTE).enumerate() {
+            let chunk_msg = OtaChunkPayload {
+                schema_version: "1.0".into(),
+                campaign_id: cid.clone(),
+                device_id: did.clone(),
+                seq,
+                total: chunk_count,
+                data: B64.encode(part),
+                chunk_sha256: sha256_hex(part),
+            };
+            if let Ok(json) = serde_json::to_string(&chunk_msg) {
+                let _ = mqtt.publish(chunk_topic.clone(), QoS::AtLeastOnce, false, json).await;
+            }
+            tokio::time::sleep(Duration::from_millis(CHUNK_DELAY_MS)).await;
+        }
+        log::info!("Kampanye OTA {} selesai dikirim ({} chunk) ke {}", cid, chunk_count, did);
+    });
 
-    if let Err(e) = data
-        .mqtt_client
-        .publish(&data.ota_trigger_topic, QoS::AtLeastOnce, true, trigger)
-        .await
-    {
-        log::error!("Gagal publish trigger OTA ke MQTT: {e}");
-        return HttpResponse::Ok().body(format!(
-            "Firmware {} aktif di DB, tetapi gagal publish MQTT: {e}",
-            fw.version
-        ));
-    }
-
-    log::info!(
-        "Trigger OTA v{} dikirim ke {}",
-        fw.version,
-        data.ota_trigger_topic
-    );
-    HttpResponse::Ok().body(format!(
-        "Firmware {} aktif dan trigger OTA dikirim ke MQTT",
-        fw.version
-    ))
+    HttpResponse::Ok().json(serde_json::json!({
+        "status": "offering",
+        "campaign_id": campaign_id,
+        "device_id": device_id,
+        "chunk_count": chunk_count,
+        "fw_version": fw.version,
+    }))
 }
 
-/// DELETE /api/ota/firmware/{id} (admin)
+/// DELETE /api/ota/firmware/{id}
+#[delete("/api/ota/firmware/{id}")]
 pub async fn delete_firmware(
     req: HttpRequest,
-    data: web::Data<AppState>,
+    state: web::Data<AppState>,
     path: web::Path<String>,
 ) -> impl Responder {
-    require_admin!(req);
-    let id = path.into_inner();
-    let fw = match data
-        .firmware_collection
-        .find_one(doc! { "firmware_id": &id }, None)
-        .await
-    {
-        Ok(Some(fw)) => fw,
-        Ok(None) => return HttpResponse::NotFound().body("Firmware tidak ditemukan"),
-        Err(e) => {
-            log::error!("{e}");
-            return HttpResponse::InternalServerError().body("Gagal cari firmware");
-        }
-    };
-    if let Err(e) = data.firmware_container.blob_client(&fw.blob_name).delete().await {
-        log::warn!("Hapus blob gagal (lanjut hapus metadata): {e}");
+    if !check_api_key(&req, &state.api_key) {
+        return HttpResponse::Unauthorized().json(serde_json::json!({"error": "Invalid X-API-Key"}));
     }
-    match data
-        .firmware_collection
-        .delete_one(doc! { "firmware_id": &id }, None)
-        .await
-    {
-        Ok(_) => HttpResponse::Ok().body(format!("Firmware {id} dihapus")),
-        Err(e) => {
-            log::error!("{e}");
-            HttpResponse::InternalServerError().body("Gagal hapus firmware")
-        }
-    }
-}
-
-/// GET /api/ota/devices (admin)
-pub async fn list_devices(req: HttpRequest, data: web::Data<AppState>) -> impl Responder {
-    require_admin!(req);
-    match data.device_collection.find(None, None).await {
-        Ok(c) => HttpResponse::Ok().json(c.try_collect::<Vec<_>>().await.unwrap_or_default()),
-        Err(e) => {
-            log::error!("List device gagal: {e}");
-            HttpResponse::InternalServerError().body("Gagal ambil daftar device")
-        }
-    }
-}
-
-/// GET /api/ota/check?device_id=..&current_version=..
-pub async fn check_update(
-    data: web::Data<AppState>,
-    q: web::Query<OtaCheckQuery>,
-) -> impl Responder {
-    let _ = data
-        .device_collection
-        .update_one(
-            doc! { "device_id": &q.device_id },
-            doc! {
-                "$set": { "device_id": &q.device_id, "current_version": &q.current_version, "last_check_at": now_str() },
-                "$setOnInsert": { "update_status": "up-to-date" }
-            },
-            mongodb::options::UpdateOptions::builder().upsert(true).build(),
-        )
-        .await;
-
-    let none = OtaCheckResponse {
-        update_available: false,
-        firmware_id: None,
-        version: None,
-        sha256: None,
-        file_size: None,
-    };
-
-    let fw = match data
-        .firmware_collection
-        .find_one(doc! { "is_active": true }, None)
-        .await
-    {
-        Ok(Some(fw)) => fw,
-        Ok(None) => return HttpResponse::Ok().json(none),
-        Err(e) => {
-            log::error!("Cek firmware aktif gagal: {e}");
-            return HttpResponse::InternalServerError().body("Gagal cek firmware");
-        }
-    };
-
-    let current =
-        semver::Version::parse(&q.current_version).unwrap_or_else(|_| semver::Version::new(0, 0, 0));
-    let latest =
-        semver::Version::parse(&fw.version).unwrap_or_else(|_| semver::Version::new(0, 0, 0));
-
-    if latest > current {
-        let _ = data
-            .device_collection
-            .update_one(
-                doc! { "device_id": &q.device_id, "update_status": "up-to-date" },
-                doc! { "$set": { "update_status": "pending" } },
-                None,
-            )
-            .await;
-        HttpResponse::Ok().json(OtaCheckResponse {
-            update_available: true,
-            firmware_id: Some(fw.firmware_id),
-            version: Some(fw.version),
-            sha256: Some(fw.sha256),
-            file_size: Some(fw.file_size),
-        })
+    let fw_id = path.into_inner();
+    let col = state.db.collection::<FirmwareRecord>("firmwares");
+    if let Ok(Some(fw)) = col.find_one(doc! { "firmware_id": &fw_id }, None).await {
+        let _ = state.blob_container.blob_client(&fw.blob_name).delete().await;
+        let _ = col.delete_one(doc! { "firmware_id": &fw_id }, None).await;
+        HttpResponse::Ok().json(serde_json::json!({"deleted": fw_id}))
     } else {
-        let _ = data
-            .device_collection
-            .update_one(
-                doc! { "device_id": &q.device_id, "update_status": { "$in": ["pending", "success"] } },
-                doc! { "$set": { "update_status": "up-to-date" } },
-                None,
-            )
-            .await;
-        HttpResponse::Ok().json(none)
+        HttpResponse::NotFound().json(serde_json::json!({"error": "Firmware tidak ditemukan"}))
     }
 }
 
-async fn stream_firmware_record(data: &AppState, fw: FirmwareRecord) -> HttpResponse {
-    match data
-        .firmware_container
-        .blob_client(&fw.blob_name)
-        .get_content()
-        .await
-    {
-        Ok(bytes) => HttpResponse::Ok()
-            .content_type("application/octet-stream")
-            .append_header(("X-Firmware-SHA256", fw.sha256))
-            .append_header(("X-Firmware-Version", fw.version))
-            .body(bytes),
-        Err(e) => {
-            log::error!("Ambil blob gagal: {e}");
-            HttpResponse::BadGateway().body("Gagal ambil firmware dari Blob Storage")
-        }
+/// GET /api/ota/devices (D1, D2, D4)
+#[get("/api/ota/devices")]
+pub async fn list_devices(req: HttpRequest, state: web::Data<AppState>) -> impl Responder {
+    if !check_api_key(&req, &state.api_key) {
+        return HttpResponse::Unauthorized().json(serde_json::json!({"error": "Invalid X-API-Key"}));
     }
-}
-
-/// FIX Bug 1: GET /api/ota/download -> kirim firmware yang sedang aktif
-pub async fn download_active_firmware(data: web::Data<AppState>) -> impl Responder {
-    match data
-        .firmware_collection
-        .find_one(doc! { "is_active": true }, None)
-        .await
-    {
-        Ok(Some(fw)) => stream_firmware_record(&data, fw).await,
-        Ok(None) => HttpResponse::NotFound().body("Belum ada firmware aktif"),
-        Err(e) => {
-            log::error!("{e}");
-            HttpResponse::InternalServerError().body("Gagal proses download")
-        }
-    }
-}
-
-/// GET /api/ota/download/{firmware_id}
-pub async fn download_firmware(
-    data: web::Data<AppState>,
-    path: web::Path<String>,
-) -> impl Responder {
-    let id = path.into_inner();
-    match data
-        .firmware_collection
-        .find_one(doc! { "firmware_id": &id }, None)
-        .await
-    {
-        Ok(Some(fw)) => stream_firmware_record(&data, fw).await,
-        Ok(None) => HttpResponse::NotFound().body("Firmware tidak ditemukan"),
-        Err(e) => {
-            log::error!("{e}");
-            HttpResponse::InternalServerError().body("Gagal proses download")
-        }
-    }
-}
-
-/// POST /api/ota/confirm
-pub async fn confirm_update(
-    data: web::Data<AppState>,
-    body: web::Json<OtaConfirmBody>,
-) -> impl Responder {
-    let version = match data
-        .firmware_collection
-        .find_one(doc! { "firmware_id": &body.firmware_id }, None)
-        .await
-    {
-        Ok(Some(fw)) => fw.version,
-        _ => return HttpResponse::NotFound().body("Firmware tidak ditemukan"),
+    let col = state.db.collection::<mongodb::bson::Document>("devices");
+    let mut cursor = match col.find(None, None).await {
+        Ok(c) => c,
+        Err(e) => return HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()})),
     };
-    let ok = body.status == "success";
-    let status = if ok { "success" } else { "failed" };
-    let mut set = doc! {
-        "device_id": &body.device_id,
-        "update_status": status,
-        "last_check_at": now_str()
-    };
-    if ok {
-        set.insert("current_version", version);
-        set.insert("last_update_at", now_str());
+    let mut items = Vec::new();
+    while let Some(Ok(d)) = cursor.next().await {
+        items.push(d);
     }
-    let _ = data
-        .device_collection
-        .update_one(
-            doc! { "device_id": &body.device_id },
-            doc! { "$set": set },
-            mongodb::options::UpdateOptions::builder().upsert(true).build(),
-        )
-        .await;
-    HttpResponse::Ok().body("Konfirmasi diterima")
+    HttpResponse::Ok().json(items)
 }
