@@ -1,388 +1,327 @@
+// Ubah ke URL Cloudflare Tunnel (https://...) saat dashboard di-online-kan
 const BACKEND_URL = "http://127.0.0.1:8080";
-document.getElementById("backendLabel").textContent = BACKEND_URL;
 
-const PALETTE = ["#38bdf8", "#2dd4bf", "#f472b6", "#fbbf24", "#a78bfa"];
-const state = {
-  connected: true,
-  page: "historis",
-  adminKey: "",
-  devices: [],
-  colors: {},
-  activeDevices: new Set(),
-  rawHistory: [],
-  lastRealtime: [],
+const pageInfo = {
+  overview: ["Ringkasan Platform", "Pantau kesehatan data masuk dan tren konsentrasi gas dari ESP32-S3 (Dataset D3)."],
+  devices:  ["Perangkat & Firmware", "Status koneksi board ESP32-S3 dan versi firmware yang sedang berjalan."],
+  ota:      ["Update Firmware (OTA)", "Upload file .bin ke Azure Blob Storage lalu dorong pembaruan lewat MQTT."],
+  alarms:   ["Alarm & Log Error", "Daftar alarm konsentrasi gas, hilang kontak, dan pesan gagal validasi (dead-letter)."]
 };
 
-// Escape HTML agar aman dari XSS / karakter khusus
+const getApiKey = () => localStorage.getItem("ota_api_key") || "";
+const apiKeyInput = document.getElementById("apiKeyInput");
+const apiKeyStatus = document.getElementById("apiKeyStatus");
+apiKeyInput.value = getApiKey();
+if (getApiKey()) apiKeyStatus.textContent = "Key tersimpan di browser";
+
+document.getElementById("saveApiKeyBtn").addEventListener("click", () => {
+  const val = apiKeyInput.value.trim();
+  localStorage.setItem("ota_api_key", val);
+  apiKeyStatus.textContent = val ? "Key tersimpan" : "Key dihapus";
+  loadAll();
+});
+
+document.getElementById("closeWelcome").addEventListener("click", () => {
+  document.getElementById("welcomeStrip").classList.add("hidden");
+});
+
+document.getElementById("fwFile").addEventListener("change", (e) => {
+  const f = e.target.files[0];
+  document.getElementById("fileLabel").innerHTML = f
+    ? `File dipilih: <strong>${esc(f.name)}</strong> (${(f.size / 1024).toFixed(1)} KB)`
+    : `Klik atau tarik file <strong>.bin</strong> ke sini`;
+});
+
+// Navigasi antar halaman
+document.querySelectorAll(".nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    const id = btn.dataset.page;
+    document.getElementById(`page-${id}`).classList.add("active");
+    document.getElementById("pageTitle").textContent = pageInfo[id][0];
+    document.getElementById("pageDesc").textContent = pageInfo[id][1];
+  });
+});
+
 function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+  return String(s ?? "-").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   }[c]));
 }
 
-function authHeaders() {
-  return { "X-API-Key": state.adminKey };
+function emptyRow(cols, msg) {
+  return `<tr><td colspan="${cols}" class="empty-cell">${msg}</td></tr>`;
 }
 
-function setStatus(ok, text) {
-  const dot = document.getElementById("statusDot");
-  dot.className = "dot " + (ok ? "ok" : "err");
-  document.getElementById("globalStatus").textContent = text;
+function deviceBadge(d) {
+  if (d.status === "online") return `<span class="badge badge-green">Online</span>`;
+  if (d.alasan === "shutdown") return `<span class="badge badge-blue">Shutdown</span>`;
+  return `<span class="badge badge-red">Hilang Kontak</span>`;
 }
 
-function fmtBytes(b) {
-  if (!b) return "0 B";
-  const u = ["B", "KB", "MB", "GB"];
-  const i = Math.floor(Math.log(b) / Math.log(1024));
-  return `${(b / Math.pow(1024, i)).toFixed(2)} ${u[i]}`;
+function otaBadge(state) {
+  const s = state || "IDLE";
+  if (s === "CONFIRMED") return `<span class="badge badge-green">${esc(s)}</span>`;
+  if (s === "FAILED" || s === "ROLLED_BACK") return `<span class="badge badge-red">${esc(s)}</span>`;
+  if (["DOWNLOADING", "VERIFYING", "SELF_TEST", "REBOOTING"].includes(s))
+    return `<span class="badge badge-amber">${esc(s)}</span>`;
+  return `<span class="badge badge-blue">${esc(s)}</span>`;
 }
 
-function fmtDate(iso) {
-  return iso ? new Date(iso).toLocaleString("id-ID", {
-    day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit"
-  }) : "-";
+async function apiFetch(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  const key = getApiKey();
+  if (key) headers["X-API-Key"] = key;
+  const res = await fetch(`${BACKEND_URL}${path}`, { ...opts, headers });
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  return res.json();
 }
 
-// Clock & Admin Key
-setInterval(() => {
-  document.getElementById("clockDisplay").textContent = new Date().toLocaleTimeString("id-ID") + " WIB";
-}, 1000);
+// Grafik Chart.js
+const ctx = document.getElementById("gasChart").getContext("2d");
+const tealGrad = ctx.createLinearGradient(0, 0, 0, 320);
+tealGrad.addColorStop(0, "rgba(45, 212, 191, 0.24)");
+tealGrad.addColorStop(1, "rgba(45, 212, 191, 0)");
 
-document.getElementById("adminKeyInput").addEventListener("input", (e) => {
-  state.adminKey = e.target.value;
-});
+const amberGrad = ctx.createLinearGradient(0, 0, 0, 320);
+amberGrad.addColorStop(0, "rgba(245, 158, 11, 0.20)");
+amberGrad.addColorStop(1, "rgba(245, 158, 11, 0)");
 
-document.getElementById("btnConnect").addEventListener("click", (e) => {
-  state.connected = !state.connected;
-  e.target.textContent = state.connected ? "Pause Koneksi" : "Sambung Lagi";
-  if (state.connected) refreshCurrentPage();
-  else setStatus(false, "Koneksi dijeda");
-});
-
-// Navigasi Halaman
-const pageTitles = {
-  historis: "Grafik Historis Sensor & Inferensi",
-  realtime: "Monitoring Data Realtime",
-  ota: "OTA Manager & Azure Blob Registry",
-  laporan: "Laporan PDF Otomatis (gnuplot + LaTeX)",
-};
-
-document.querySelectorAll(".nav-item").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    state.page = btn.dataset.page;
-    document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
-    btn.classList.add("active");
-    document.getElementById(`page-${state.page}`).classList.add("active");
-    document.getElementById("pageTitle").textContent = pageTitles[state.page];
-    if (state.connected) refreshCurrentPage();
-  });
-});
-
-function refreshCurrentPage() {
-  if (state.page === "historis") loadHistory();
-  if (state.page === "realtime") loadRealtime();
-  if (state.page === "ota") { loadFirmwares(); loadOtaDevices(); }
-}
-
-// Chart.js Historis
-const historyChart = new Chart(document.getElementById("historyChart"), {
+const gasChart = new Chart(ctx, {
   type: "line",
-  data: { datasets: [] },
+  data: {
+    labels: [],
+    datasets: [
+      {
+        label: "Ethylene (ppm)",
+        data: [],
+        borderColor: "#2dd4bf",
+        backgroundColor: tealGrad,
+        borderWidth: 2,
+        fill: true,
+        tension: 0.35,
+        pointRadius: 2
+      },
+      {
+        label: "CO / CH4 (ppm)",
+        data: [],
+        borderColor: "#f59e0b",
+        backgroundColor: amberGrad,
+        borderWidth: 2,
+        fill: true,
+        tension: 0.35,
+        pointRadius: 2
+      }
+    ]
+  },
   options: {
     responsive: true,
     maintainAspectRatio: false,
-    animation: false,
-    parsing: false,
+    interaction: { mode: "index", intersect: false },
+    plugins: { legend: { display: false } },
     scales: {
-      x: { type: "time", time: { tooltipFormat: "HH:mm:ss" }, ticks: { color: "#8fa0b5" }, grid: { color: "#1c2838" } },
-      y: { ticks: { color: "#8fa0b5" }, grid: { color: "#1c2838" } },
-    },
-    plugins: { legend: { labels: { color: "#cbd5e1" } } },
-  },
-});
-
-function syncDevices(records) {
-  let changed = false;
-  records.forEach((r) => {
-    if (!state.devices.includes(r.device_id)) {
-      state.devices.push(r.device_id);
-      state.colors[r.device_id] = PALETTE[(state.devices.length - 1) % PALETTE.length];
-      state.activeDevices.add(r.device_id);
-      changed = true;
+      x: { ticks: { color: "#8b9bb4", font: { size: 11 } }, grid: { color: "rgba(148,163,184,0.08)" } },
+      y: { ticks: { color: "#8b9bb4", font: { size: 11 } }, grid: { color: "rgba(148,163,184,0.08)" } }
     }
-  });
-  if (changed) renderDeviceChips();
-}
-
-function renderDeviceChips() {
-  const wrap = document.getElementById("deviceFilters");
-  wrap.innerHTML = state.devices.map((id) => `
-    <label class="chip">
-      <input type="checkbox" data-id="${esc(id)}" ${state.activeDevices.has(id) ? "checked" : ""} />
-      <span class="dot" style="background:${state.colors[id]}"></span>
-      <span>${esc(id)}</span>
-    </label>
-  `).join("");
-  wrap.querySelectorAll("input").forEach((cb) => {
-    cb.addEventListener("change", () => {
-      if (cb.checked) state.activeDevices.add(cb.dataset.id);
-      else state.activeDevices.delete(cb.dataset.id);
-      renderHistoryChart();
-    });
-  });
-}
-
-function renderHistoryChart() {
-  const datasets = [];
-  state.devices.filter((id) => state.activeDevices.has(id)).forEach((id) => {
-    const rows = state.rawHistory.filter((r) => r.device_id === id);
-    datasets.push({
-      label: `${id} - Temp (°C)`,
-      data: rows.map((r) => ({ x: new Date(r.timestamp), y: r.temperature })),
-      borderColor: state.colors[id], borderWidth: 2, pointRadius: 1.5, tension: 0.25,
-    });
-    datasets.push({
-      label: `${id} - Humid (%)`,
-      data: rows.map((r) => ({ x: new Date(r.timestamp), y: r.humidity })),
-      borderColor: state.colors[id], borderWidth: 2, borderDash: [5, 4], pointRadius: 1.5, tension: 0.25,
-    });
-  });
-  historyChart.data.datasets = datasets;
-  historyChart.update();
-}
-
-async function loadHistory() {
-  const limit = document.getElementById("historyLimit").value;
-  try {
-    const res = await fetch(`${BACKEND_URL}/api/inference/history?limit=${limit}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    state.rawHistory = await res.json();
-    syncDevices(state.rawHistory);
-    setStatus(true, "Terhubung ke backend");
-    const last = state.rawHistory[state.rawHistory.length - 1];
-    document.getElementById("kpiTotal").textContent = state.rawHistory.length;
-    document.getElementById("kpiDevices").textContent = state.devices.length;
-    document.getElementById("kpiTemp").textContent = last ? `${Number(last.temperature).toFixed(1)} °C` : "-";
-    document.getElementById("kpiHum").textContent = last ? `${Number(last.humidity).toFixed(1)} %` : "-";
-    document.getElementById("historyStatus").textContent = `Diperbarui: ${new Date().toLocaleTimeString("id-ID")}`;
-    renderHistoryChart();
-  } catch (err) {
-    setStatus(false, "Gagal konek backend");
-    document.getElementById("historyStatus").textContent = `Gagal muat histori: ${err.message}`;
-  }
-}
-
-async function loadRealtime() {
-  const grid = document.getElementById("realtimeGrid");
-  try {
-    const res = await fetch(`${BACKEND_URL}/api/inference/latest-per-device`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const rows = await res.json();
-    state.lastRealtime = rows;
-    setStatus(true, "Terhubung ke backend");
-    grid.innerHTML = rows.length === 0
-      ? `<p class="muted-note">Belum ada data masuk dari ESP32-S3.</p>`
-      : rows.map((r) => `
-        <div class="device-card" style="border-left-color:${state.colors[r.device_id] || '#38bdf8'}">
-          <div class="device-top">
-            <strong>${esc(r.device_id)}</strong>
-            <span class="pill ok">${esc(r.prediction || "OK")}</span>
-          </div>
-          <div class="metrics-3">
-            <div class="metric-box"><small>Temp</small><strong>${Number(r.temperature).toFixed(1)}°C</strong></div>
-            <div class="metric-box"><small>Humid</small><strong>${Number(r.humidity).toFixed(1)}%</strong></div>
-            <div class="metric-box"><small>FW</small><strong>${r.fw_version ? "v" + esc(r.fw_version) : "-"}</strong></div>
-          </div>
-          <p class="muted-note">Update: ${fmtDate(r.timestamp)}</p>
-        </div>
-      `).join("");
-  } catch (err) {
-    setStatus(false, "Gagal konek backend");
-    grid.innerHTML = `<p class="muted-note" style="color:#f87171">Gagal muat realtime: ${esc(err.message)}</p>`;
-  }
-}
-
-// Export CSV
-function downloadCSV(rows, filename) {
-  if (!rows.length) return alert("Belum ada data untuk diekspor.");
-  const header = "timestamp,device_id,temperature,humidity,fw_version\n";
-  const body = rows.map((r) =>
-    `${r.timestamp},${r.device_id},${r.temperature},${r.humidity},${r.fw_version ?? ""}`
-  ).join("\n");
-  const blob = new Blob([header + body], { type: "text/csv;charset=utf-8;" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = filename;
-  a.click();
-}
-
-// OTA Upload Dropzone
-const dropZone = document.getElementById("dropZone");
-const otaFile = document.getElementById("otaFile");
-dropZone.addEventListener("click", () => otaFile.click());
-otaFile.addEventListener("change", () => {
-  if (otaFile.files[0]) document.getElementById("otaFileName").textContent = otaFile.files[0].name;
-});
-["dragenter", "dragover"].forEach((ev) => dropZone.addEventListener(ev, (e) => {
-  e.preventDefault(); dropZone.classList.add("drag");
-}));
-["dragleave", "drop"].forEach((ev) => dropZone.addEventListener(ev, (e) => {
-  e.preventDefault(); dropZone.classList.remove("drag");
-}));
-dropZone.addEventListener("drop", (e) => {
-  if (e.dataTransfer.files[0]) {
-    otaFile.files = e.dataTransfer.files;
-    document.getElementById("otaFileName").textContent = e.dataTransfer.files[0].name;
   }
 });
 
-document.getElementById("formOtaUpload").addEventListener("submit", async (e) => {
+async function loadAll() {
+  const connPill = document.getElementById("connPill");
+  const now = new Date().toLocaleTimeString("id-ID");
+
+  // D5 Health
+  try {
+    const h = await apiFetch("/health");
+    document.getElementById("kpiReceived").textContent = h.received ?? 0;
+    document.getElementById("kpiRejected").textContent = h.rejected ?? 0;
+    document.getElementById("kpiDuplicate").textContent = h.duplicate ?? 0;
+    connPill.innerHTML = `<span class="dot ok"></span><span>Backend terhubung</span>`;
+    document.getElementById("syncTime").textContent = `Diperbarui ${now}`;
+  } catch {
+    connPill.innerHTML = `<span class="dot err"></span><span>Backend belum terhubung</span>`;
+    document.getElementById("syncTime").textContent = `Offline (${now})`;
+    document.getElementById("chartEmpty").classList.remove("hidden");
+    document.getElementById("devicesBody").innerHTML = emptyRow(7, "Backend belum menyala. Jalankan <code>cargo run</code> di folder <code>backend/</code>.");
+    document.getElementById("firmwareBody").innerHTML = emptyRow(6, "Menunggu koneksi ke backend...");
+    document.getElementById("otaProgressBody").innerHTML = emptyRow(6, "Menunggu koneksi ke backend...");
+    document.getElementById("alarmsBody").innerHTML = emptyRow(5, "Menunggu koneksi ke backend...");
+    document.getElementById("deadLettersBody").innerHTML = emptyRow(4, "Menunggu koneksi ke backend...");
+    return;
+  }
+
+  // D3 Inference History
+  try {
+    const rows = await apiFetch("/api/inference/history?limit=150");
+    if (!rows.length) {
+      document.getElementById("chartEmpty").classList.remove("hidden");
+    } else {
+      document.getElementById("chartEmpty").classList.add("hidden");
+      gasChart.data.labels = rows.map((r) => (r.ts || "").slice(11, 19));
+      gasChart.data.datasets[0].data = rows.map((r) => r.nilai?.ethylene_ppm ?? null);
+      gasChart.data.datasets[1].data = rows.map((r) => r.nilai?.gas_companion_ppm ?? null);
+      gasChart.update();
+    }
+  } catch {
+    document.getElementById("chartEmpty").classList.remove("hidden");
+  }
+
+  // D6 Alarms & Dead-Letters
+  try {
+    const alarms = await apiFetch("/api/alarms");
+    document.getElementById("kpiAlarms").textContent = alarms.filter((a) => a.active).length;
+    document.getElementById("alarmsBody").innerHTML = alarms.length
+      ? alarms.map((a) => `
+          <tr>
+            <td>${esc(a.ts)}</td>
+            <td><code>${esc(a.device_id)}</code></td>
+            <td><span class="badge ${a.level === "kritis" ? "badge-red" : "badge-amber"}">${esc(a.level)}</span></td>
+            <td>${esc(a.alarm_type)}</td>
+            <td>${esc(a.message)}</td>
+          </tr>
+        `).join("")
+      : emptyRow(5, "Belum ada alarm tercatat.");
+
+    const dls = await apiFetch("/api/dead-letters");
+    document.getElementById("deadLettersBody").innerHTML = dls.length
+      ? dls.map((d) => `
+          <tr>
+            <td>${esc(d.ts)}</td>
+            <td><code>${esc(d.topic)}</code></td>
+            <td><span class="badge badge-amber">${esc(d.reason)}</span></td>
+            <td><code>${esc((d.payload || "").slice(0, 90))}</code></td>
+          </tr>
+        `).join("")
+      : emptyRow(4, "Tidak ada pesan yang ditolak.");
+  } catch {}
+
+  // D1, D2, D4 (butuh X-API-Key)
+  if (!getApiKey()) {
+    const msg = "Masukkan <strong>OTA Admin API Key</strong> di pojok kiri bawah untuk memuat data ini.";
+    document.getElementById("devicesBody").innerHTML = emptyRow(7, msg);
+    document.getElementById("firmwareBody").innerHTML = emptyRow(6, msg);
+    document.getElementById("otaProgressBody").innerHTML = emptyRow(6, msg);
+    return;
+  }
+
+  try {
+    const devices = await apiFetch("/api/ota/devices");
+    document.getElementById("devOnline").textContent = devices.filter((d) => d.status === "online").length;
+    document.getElementById("devShutdown").textContent = devices.filter((d) => d.status !== "online" && d.alasan === "shutdown").length;
+    document.getElementById("devWill").textContent = devices.filter((d) => d.status !== "online" && d.alasan === "will").length;
+
+    document.getElementById("devicesBody").innerHTML = devices.length
+      ? devices.map((d) => `
+          <tr>
+            <td><code>${esc(d.device_id)}</code></td>
+            <td>${deviceBadge(d)}</td>
+            <td>${esc(d.alasan)}</td>
+            <td><strong>${esc(d.fw_version)}</strong></td>
+            <td>${esc(d.slot_aktif)}</td>
+            <td><span class="badge badge-muted">${esc(d.mode)}</span></td>
+            <td>${esc(d.last_seen)}</td>
+          </tr>
+        `).join("")
+      : emptyRow(7, "Belum ada perangkat yang mengirim data.");
+
+    document.getElementById("otaProgressBody").innerHTML = devices.length
+      ? devices.map((d) => {
+          const recv = d.ota_chunk_diterima ?? 0;
+          const total = d.ota_chunk_total ?? 0;
+          const pct = total > 0 ? Math.min(100, Math.round((recv / total) * 100)) : 0;
+          return `
+            <tr>
+              <td><code>${esc(d.device_id)}</code></td>
+              <td><code>${esc(d.ota_campaign_id)}</code></td>
+              <td>${otaBadge(d.ota_state)}</td>
+              <td>
+                <div class="prog">
+                  <div class="prog-track"><div class="prog-bar" style="width:${pct}%"></div></div>
+                  <span>${recv}/${total}</span>
+                </div>
+              </td>
+              <td>${esc(d.ota_target_fw)}</td>
+              <td>${esc(d.ota_alasan)}</td>
+            </tr>
+          `;
+        }).join("")
+      : emptyRow(6, "Belum ada kampanye OTA yang berjalan.");
+  } catch {
+    document.getElementById("devicesBody").innerHTML = emptyRow(7, "API Key tidak cocok atau gagal memuat data perangkat.");
+  }
+
+  try {
+    const fws = await apiFetch("/api/ota/firmware");
+    document.getElementById("firmwareBody").innerHTML = fws.length
+      ? fws.map((f) => `
+          <tr>
+            <td><strong>${esc(f.version)}</strong></td>
+            <td>${esc(f.version_code)}</td>
+            <td>${(f.size_bytes / 1024).toFixed(1)} KB</td>
+            <td><code>${esc((f.sha256 || "").slice(0, 12))}...</code></td>
+            <td>${f.is_active ? `<span class="badge badge-green">Aktif</span>` : `<span class="badge badge-muted">Arsip</span>`}</td>
+            <td>
+              <div class="row-actions">
+                <button class="btn btn-primary btn-sm" onclick="activateFw('${esc(f.firmware_id)}')">Kirim OTA</button>
+                <button class="btn btn-danger btn-sm" onclick="deleteFw('${esc(f.firmware_id)}')">Hapus</button>
+              </div>
+            </td>
+          </tr>
+        `).join("")
+      : emptyRow(6, "Belum ada firmware di cloud. Upload file <code>.bin</code> melalui form di atas.");
+  } catch {}
+}
+
+window.activateFw = async (id) => {
+  const device_id = document.getElementById("targetDeviceId").value.trim();
+  const allow_downgrade = document.getElementById("allowDowngrade").checked;
+  if (!device_id) return alert("Isi Device ID target terlebih dahulu.");
+  try {
+    const res = await apiFetch(`/api/ota/firmware/${id}/activate`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id, allow_downgrade })
+    });
+    alert(`OTA dimulai: ${res.campaign_id} (${res.chunk_count} chunk) ke ${res.device_id}`);
+    loadAll();
+  } catch (e) {
+    alert(`Gagal mengirim OTA: ${e.message}`);
+  }
+};
+
+window.deleteFw = async (id) => {
+  if (!confirm("Hapus firmware ini dari Azure Blob Storage dan database?")) return;
+  try {
+    await apiFetch(`/api/ota/firmware/${id}`, { method: "DELETE" });
+    loadAll();
+  } catch (e) {
+    alert(`Gagal menghapus: ${e.message}`);
+  }
+};
+
+document.getElementById("uploadForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const status = document.getElementById("otaUploadStatus");
-  const btn = document.getElementById("btnOtaUpload");
-  if (!otaFile.files[0]) return alert("Pilih file .bin terlebih dahulu.");
+  const file = document.getElementById("fwFile").files[0];
+  if (!file) return;
   const fd = new FormData();
-  fd.append("file", otaFile.files[0]);
-  fd.append("version", document.getElementById("otaVersion").value);
-  fd.append("description", document.getElementById("otaNotes").value);
-  fd.append("uploaded_by", document.getElementById("otaUploader").value);
-  btn.disabled = true; btn.textContent = "Uploading..."; status.textContent = "";
+  fd.append("file", file);
+  fd.append("version", document.getElementById("fwVersion").value.trim());
+  fd.append("version_code", document.getElementById("fwVersionCode").value.trim());
+  fd.append("changelog", document.getElementById("fwChangelog").value.trim());
+
   try {
-    const res = await fetch(`${BACKEND_URL}/api/ota/upload`, {
-      method: "POST", headers: authHeaders(), body: fd,
-    });
-    if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
-    status.style.color = "#4ade80";
-    status.textContent = "Upload firmware berhasil ke Azure Blob!";
+    await apiFetch("/api/ota/upload", { method: "POST", body: fd });
+    alert("Firmware berhasil di-upload ke Azure Blob Storage.");
     e.target.reset();
-    document.getElementById("otaFileName").innerHTML = "Klik atau tarik file <strong>.bin</strong> ke sini";
-    loadFirmwares();
+    document.getElementById("fileLabel").innerHTML = `Klik atau tarik file <strong>.bin</strong> ke sini`;
+    loadAll();
   } catch (err) {
-    status.style.color = "#f87171";
-    status.textContent = `Gagal: ${err.message}`;
-  } finally {
-    btn.disabled = false; btn.textContent = "Upload Firmware";
+    alert(`Gagal upload: ${err.message}`);
   }
 });
 
-async function loadFirmwares() {
-  const tbody = document.getElementById("firmwareTableBody");
-  if (!state.adminKey) {
-    tbody.innerHTML = `<tr><td colspan="5" class="muted-note">Isi Admin API Key di sidebar kiri dulu.</td></tr>`;
-    return;
-  }
-  try {
-    const res = await fetch(`${BACKEND_URL}/api/ota/firmware`, { headers: authHeaders() });
-    if (!res.ok) throw new Error(res.status === 401 ? "Admin Key salah" : `HTTP ${res.status}`);
-    const list = await res.json();
-    tbody.innerHTML = list.length === 0
-      ? `<tr><td colspan="5" class="muted-note">Belum ada firmware di registry.</td></tr>`
-      : list.map((fw) => `
-        <tr>
-          <td><strong>v${esc(fw.version)}</strong></td>
-          <td><code>${esc(fw.filename)}</code><br><small style="color:#8fa0b5">${esc((fw.sha256 || "").slice(0, 12))}...</small></td>
-          <td>${fmtBytes(fw.file_size)}<br><small style="color:#8fa0b5">${esc(fw.uploaded_by)} &bull; ${fmtDate(fw.uploaded_at)}</small></td>
-          <td><span class="pill ${fw.is_active ? "ok" : "muted"}">${fw.is_active ? "aktif" : "arsip"}</span></td>
-          <td>
-            ${!fw.is_active ? `<button class="btn btn-success btn-sm" data-act="${esc(fw.firmware_id)}">Aktifkan</button>` : ""}
-            <button class="btn btn-danger btn-sm" data-del="${esc(fw.firmware_id)}">Hapus</button>
-          </td>
-        </tr>
-      `).join("");
-    tbody.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", () => activateFw(b.dataset.act)));
-    tbody.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", () => deleteFw(b.dataset.del)));
-  } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="5" style="color:#f87171">Gagal: ${esc(err.message)}</td></tr>`;
-  }
-}
-
-async function activateFw(id) {
-  if (!confirm("Aktifkan firmware ini untuk OTA?")) return;
-  const res = await fetch(`${BACKEND_URL}/api/ota/firmware/${id}/activate`, { method: "PUT", headers: authHeaders() });
-  if (!res.ok) return alert(await res.text());
-  loadFirmwares(); loadOtaDevices();
-}
-
-async function deleteFw(id) {
-  if (!confirm("Hapus firmware ini dari database dan Blob Storage?")) return;
-  const res = await fetch(`${BACKEND_URL}/api/ota/firmware/${id}`, { method: "DELETE", headers: authHeaders() });
-  if (!res.ok) return alert(await res.text());
-  loadFirmwares();
-}
-
-async function loadOtaDevices() {
-  const grid = document.getElementById("otaDeviceGrid");
-  if (!state.adminKey) {
-    grid.innerHTML = `<p class="muted-note">Isi Admin API Key di sidebar kiri dulu.</p>`;
-    return;
-  }
-  try {
-    const res = await fetch(`${BACKEND_URL}/api/ota/devices`, { headers: authHeaders() });
-    if (!res.ok) throw new Error(res.status === 401 ? "Admin Key salah" : `HTTP ${res.status}`);
-    const list = await res.json();
-    grid.innerHTML = list.length === 0
-      ? `<p class="muted-note">Belum ada perangkat terdaftar.</p>`
-      : list.map((d) => {
-        const st = d.update_status || "unknown";
-        const cls = ["success", "up-to-date", "verified"].includes(st) ? "ok"
-          : ["pending", "downloading"].includes(st) ? "warn" : "danger";
-        return `
-          <div class="device-card">
-            <div class="device-top">
-              <strong>${esc(d.device_id)}</strong>
-              <span class="pill ${cls}">${esc(st)}</span>
-            </div>
-            <p class="muted-note">Versi: <strong>v${esc(d.current_version || "?")}</strong></p>
-            <p class="muted-note">Check: ${fmtDate(d.last_check_at)}</p>
-            <p class="muted-note">Update: ${fmtDate(d.last_update_at)}</p>
-          </div>`;
-      }).join("");
-  } catch (err) {
-    grid.innerHTML = `<p class="muted-note" style="color:#f87171">Gagal: ${esc(err.message)}</p>`;
-  }
-}
-
-// Laporan Otomatis (siap dihubungkan ke endpoint POST /api/report/generate)
-const today = new Date().toISOString().slice(0, 10);
-document.getElementById("repEnd").value = today;
-document.getElementById("repStart").value = today;
-function updateRepCmd() {
-  const a = document.getElementById("repStart").value || "2026-12-01";
-  const b = document.getElementById("repEnd").value || today;
-  document.getElementById("reportCmd").textContent = `./jalankan.sh ${a} ${b}`;
-}
-document.getElementById("repStart").addEventListener("change", updateRepCmd);
-document.getElementById("repEnd").addEventListener("change", updateRepCmd);
-
-document.getElementById("btnGenReport").addEventListener("click", async () => {
-  const a = document.getElementById("repStart").value;
-  const b = document.getElementById("repEnd").value;
-  const msg = document.getElementById("reportStatus");
-  msg.style.color = "#38bdf8";
-  msg.textContent = "Meminta server menjalankan jalankan.sh...";
-  try {
-    const res = await fetch(`${BACKEND_URL}/api/report/generate?start=${a}&end=${b}`, {
-      method: "POST", headers: authHeaders(),
-    });
-    if (!res.ok) throw new Error("Endpoint /api/report/generate belum ditambahkan di backend.");
-    msg.style.color = "#4ade80";
-    msg.textContent = "Laporan PDF berhasil dibangkitkan!";
-  } catch (err) {
-    msg.style.color = "#f59e0b";
-    msg.textContent = `${err.message} Jalankan perintah manual di samping.`;
-  }
-});
-
-// Event Buttons & Auto-refresh
-document.getElementById("historyLimit").addEventListener("change", loadHistory);
-document.getElementById("btnRefreshHistory").addEventListener("click", loadHistory);
-document.getElementById("btnExportHistory").addEventListener("click", () => downloadCSV(state.rawHistory, "telemetry_historis_5c.csv"));
-document.getElementById("btnExportRealtime").addEventListener("click", () => downloadCSV(state.lastRealtime, "telemetry_realtime_5c.csv"));
-document.getElementById("btnRefreshOtaDevices").addEventListener("click", loadOtaDevices);
-document.getElementById("btnRefreshFw").addEventListener("click", loadFirmwares);
-
-loadHistory();
-setInterval(() => { if (state.connected && state.page === "realtime") loadRealtime(); }, 2000);
-setInterval(() => { if (state.connected && state.page === "historis") loadHistory(); }, 5000);
-setInterval(() => { if (state.connected && state.page === "ota") loadOtaDevices(); }, 5000);
+document.getElementById("refreshBtn").addEventListener("click", loadAll);
+loadAll();
+setInterval(loadAll, 10000);
